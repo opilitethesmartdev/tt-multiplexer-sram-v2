@@ -937,6 +937,12 @@ class TopFlow(SequentialFlow):
 		OptionalManualMacroPlacement,
 		OpenROAD.GeneratePDN,
 		OpenROAD.GlobalPlacement,
+		# Antenna diodes at the gate end of long nets. The pad ring added
+		# 1-2.5mm pad<->controller nets ending on thin gates (pad A/OE inputs,
+		# tt_ctrl inputs), which the foundry deck flags (ANT.16). Inserted at
+		# the sink and legalized by the detailed placement below. Nets that
+		# already carry a diode (the RTL ones on the SRAM nets) are skipped.
+		Odb.FuzzyDiodePlacement,
 		OpenROAD.DetailedPlacement,
 		CustomRoute,
 		OpenROAD.GlobalRouting,
@@ -1251,6 +1257,7 @@ if __name__ == '__main__':
 		# parasitics estimate then fails), and its LEF model misses most of
 		# what the foundry deck reports.
 		"DRT_ANTENNA_REPAIR_ITERS" : 0,
+		"HEURISTIC_ANTENNA_THRESHOLD" : 500,
 		# A healthy run terminates on its own once there are no violations
 		# left. The last remaining defect is one module<->mux net that the
 		# detailed router leaves both legally connected *and* with a redundant

@@ -2402,6 +2402,93 @@ class StdCellPower:
 			b += self.grid
 		return a, b
 
+	def _ring_drop(self, net, rx0, ry0, rx1, ry1, lo, hi, lane):
+		"""Last resort for a rail on an outer core row with no riser path.
+
+		The rows between the core ring and branch 0 / the top branch are
+		boxed in by the branch's mux and tiles, and the pad ring antenna
+		diodes land there. Drop on Metal2 from the rail straight to this
+		net's own Metal5 ring segment on that side (the other rings are
+		Metal4/Metal5, so Metal2 passes under them, as the pad straps do) and
+		stack Via2..Via4 only on that segment. Skip any x where the Metal2
+		would touch another net's special Metal2.
+		"""
+		tech = self.reader.db.getTech()
+		m2, m3 = tech.findLayer('Metal2'), tech.findLayer('Metal3')
+		core = self.reader.block.getCoreArea()
+		yc = (ry0 + ry1) // 2
+		below = yc < (core.yMin() + core.yMax()) // 2
+		ring = []
+		for sw in net.getSWires():
+			for w in sw.getWires():
+				if w.isVia() or w.getWireShapeType() != 'RING':
+					continue
+				if w.getTechLayer().getName() != 'Metal5' or w.getDX() <= w.getDY():
+					continue
+				if (w.yMax() <= ry0) if below else (w.yMin() >= ry1):
+					ring.append(w)
+		if not ring:
+			return False
+		b = max(ring, key=lambda w: w.yMax()) if below else min(ring, key=lambda w: w.yMin())
+		y0, y1 = (b.yMin(), ry1) if below else (ry0, b.yMax())
+		w2 = self.riser_w
+		other_m2 = []
+		for n in self.reader.block.getNets():
+			if n.getName() == net.getName():
+				continue
+			for sw in n.getSWires():
+				for w in sw.getWires():
+					if not w.isVia() and w.getTechLayer().getName() == 'Metal2':
+						other_m2.append((w.xMin(), w.yMin(), w.xMax(), w.yMax()))
+		c = self.clear + w2
+		# Pad signal pins on this side: their nets come straight down to the
+		# pad through these columns, so stay as far from them as the rail
+		# allows (a drop right above pad 9's A pin left two Metal2 spacing
+		# errors against pad_uo_out[0]).
+		pad_cols = []
+		for inst in self.reader.block.getInsts():
+			if not inst.getName().endswith('.pad_I'):
+				continue
+			for it in inst.getITerms():
+				n = it.getNet()
+				if n is None or n.isSpecial() or n.getSigType() in ('POWER', 'GROUND'):
+					continue
+				for ly, r in it.getGeometries():
+					if (r.yMax() <= y1) if below else (r.yMin() >= y0):
+						pad_cols.append((r.xMin(), r.xMax()))
+		def pad_dist(x):
+			d = [max(px0 - x, x - px1, 0) for px0, px1 in pad_cols]
+			return min(d) if d else 1 << 30
+		min_pad = 2 * self.reader.block.getDbUnitsPerMicron()
+		cands = []
+		x = lo
+		while x <= hi:
+			cands.append(x)
+			x += lane
+		cands.sort(key=pad_dist, reverse=True)
+		for x in cands:
+			if not (b.xMin() + w2 <= x <= b.xMax() - w2):
+				continue
+			if pad_dist(x) < min_pad:
+				continue
+			if any(ox0 - c < x < ox1 + c and oy0 < y1 and oy1 > y0
+					for ox0, oy0, ox1, oy1 in other_m2):
+				continue
+			sw = odb.dbSWire.create(net, "ROUTED")
+			odb.createSBoxes(sw, m2, [odb.Rect(x - w2 // 2, y0, x + w2 // 2, y1)], "STRIPE")
+			odb.createSBoxes(sw, self.v12.get(1, 1), [odb.Point(x, yc)], "STRIPE")
+			ym = (b.yMin() + b.yMax()) // 2
+			bh = min(b.yMax() - b.yMin(), 4 * w2)
+			for ly in (m3, self.riser_ly):
+				odb.createSBoxes(sw, ly, [odb.Rect(x - w2, ym - bh // 2, x + w2, ym + bh // 2)], "STRIPE")
+			odb.createSBoxes(sw, self.v23.get(1, 1), [odb.Point(x, ym)], "STRIPE")
+			odb.createSBoxes(sw, self.v34.get(1, 1), [odb.Point(x, ym)], "STRIPE")
+			odb.createSBoxes(sw, self.v45.get(1, 1), [odb.Point(x, ym)], "STRIPE")
+			print(f'StdCellPower: {net.getName()} rail at ({x/2000:.2f},{yc/2000:.2f}) '
+				f'dropped on Metal2 to its ring ({pad_dist(x)/2000:.2f}um from a pad signal pin)')
+			return True
+		return False
+
 	def _stripes(self, net):
 		ys = set()
 		for sw in net.getSWires():
@@ -2409,6 +2496,12 @@ class StdCellPower:
 				if w.isVia():
 					continue
 				if w.getTechLayer().getName() != 'Metal5':
+					continue
+				# Never the core ring: a cell on an outer row (the pad ring
+				# antenna diodes sit there) found its own ring segment
+				# "nearest", and the Metal4 riser down to the vgnd ring ran
+				# through the vdpwr ring's Metal4 copy (vdpwr-vgnd short).
+				if w.getWireShapeType() == 'RING':
 					continue
 				ys.add((w.yMin() + w.yMax()) // 2)
 		return sorted(ys)
@@ -2578,6 +2671,7 @@ class StdCellPower:
 		n_narrow = 0
 		n_blocked = 0
 		n_sideways_fail = 0
+		n_ring_drop = 0
 		unpowered = []
 
 		for net_name, rx0, ry0, rx1, ry1 in rails:
@@ -2676,6 +2770,12 @@ class StdCellPower:
 					n_risers += 1
 					continue
 
+			if found is None and self._ring_drop(net, rx0, ry0, rx1, ry1,
+					lo, hi, lane):
+				n_ring_drop += 1
+				n_risers += 1
+				continue
+
 			if found is None:
 				n_skipped += 1
 				n_sideways_fail += 1
@@ -2698,7 +2798,7 @@ class StdCellPower:
 			n_risers += 1
 
 		print(f'StdCellPower: {n_rails} rails, {n_risers} risers '
-			f'({n_sideways} sideways), {n_skipped} without a path '
+			f'({n_sideways} sideways, {n_ring_drop} Metal2 to ring), {n_skipped} without a path '
 			f'(narrow {n_narrow}, no vertical path {n_blocked}, '
 			f'sideways failed {n_sideways_fail}), '
 			f'{n_conflict} lane conflicts, {n_degenerate} degenerate, '
