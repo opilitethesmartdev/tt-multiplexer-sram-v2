@@ -54,6 +54,12 @@ SUPPLY_PIN_NAMES = set(SUPPLY_OF) | {
 }
 STDCELL_PREFIX = 'gf180mcu_fd_sc_'
 
+# Pad ring: the two "VDD Analog" pads are asig_5p0 cells whose ASIG5V terminal
+# is the analog supply itself (tt_gf_wrapper pads 25 and 63, tied to vapwr by
+# odb_power.py). Exactly that many asig_5p0 pins may sit on vapwr; one more
+# would be an analog signal pad shorted to the supply.
+ANALOG_SUPPLY_PADS = {('gf180mcu_ocd_io__asig_5p0', 'ASIG5V', 'vapwr'): 2}
+
 
 def labels(net):
 	return [t.strip() for t in (net.name or '').split(',') if t.strip()]
@@ -121,6 +127,14 @@ def check(gds):
 				errors.append({'kind': 'macro-pin-on-supply',
 					'cell': ref.name, 'instance': sc.expanded_name(),
 					'pin': pnames, 'supply': sorted(cls)})
+
+	# Allow the expected analog supply pads, and only those.
+	for (cell, pin, supply), n in ANALOG_SUPPLY_PADS.items():
+		hits = [e for e in errors if e['kind'] == 'macro-pin-on-supply'
+			and e['cell'] == cell and e['pin'] == [pin]
+			and e['supply'] == [supply]]
+		if len(hits) == n:
+			errors = [e for e in errors if e not in hits]
 
 	return errors
 

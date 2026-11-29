@@ -3,21 +3,15 @@ pdk:
   tech: 'gf180mcuD'
   scale: 2000
   die:
-    # Match the hackclub-asic-pg openframe_project_wrapper DIEAREA.
-    width:  3166630
-    height: 4766630
+    # wafer.space 1x1 slot: the gf180mcu_ocd_io pad ring, seal ring and the
+    # wafer.space ID cells take the outer 450um (TinyTapeout dev-gf frame).
+    width:  3932000
+    height: 5122000
     margin:
-      # The horizontal margin sets how much of the die width is left to the
-      # block grid. Each column must hold a full user tile (346.64um, 619
-      # sites) plus the power gate (11.2um) and the block margins, so with
-      # the SKY130-style 85um margin every column came up 4.5um short and the
-      # hardened user macros overflowed into their neighbours. 62um still
-      # leaves generous clearance to the boundary pins (whose metal sits at
-      # x -2..0.3) and makes 1x1 slots 348.32um and 2x2 slots 714.56um.
-      left:   62000
-      right:  62000
-      top:    85000
-      bottom: 85000
+      left:   450000
+      right:  450000
+      top:    450000
+      bottom: 450000
   site:
     width:  560
     height: 3920
@@ -102,6 +96,9 @@ tt:
     # All four are odd branches, so they share the top SRAM bus spine.
     # Each enabled branch costs 79 sideband wires to its mux.
     branches: [3, 7, 11, 13]
+    # Grid position of the 4x4 memory slot (mux 9, block 6). The placer keeps
+    # it free for the playground's common_sram entry.
+    common_slot: {x: 0, y: 12}
   block:
     w: -1
     h: -1
@@ -164,18 +161,11 @@ tt:
         align: 'bottom'
         anchor: 'top_level.bottom'
         offset: 3920
-    # The two corner logos are the only decorative macros that would sit on the
-    # core power grid: the vdpwr/vgnd core ring bars run up to y=4598 and the
-    # logos start at y=4520/4576 in the top corners, and every one of these
-    # macros is a solid Metal1..Metal5 block with no pins. A ring bar crossing
-    # one is a dead short (it tied vapwr to vgnd in extraction). They are moved
-    # into the free part of the top margin, clear of the ring bars (x<56 and
-    # x>3110) and of the pad straps (y>4745).
     tt_logo_corner_tl:
       width: 164000
       height: 164000
       x:
-        offset: 2000000
+        offset: 26000
       y:
         anchor: 'die.top'
         align: 'top'
@@ -184,7 +174,9 @@ tt:
       width: 220000
       height: 220000
       x:
-        offset: 2250000
+        anchor: 'die.right'
+        align: 'right'
+        offset: -26000
       y:
         anchor: 'die.top'
         align: 'top'
@@ -200,9 +192,9 @@ tt:
       width: 142800
       height: 142800
       x:
-        offset: 28800
+        offset: 26000
       y:
-        offset: 28800
+        offset: 26000
     gf180mcu_ws_ip__shuttle_id:
       width: 195500
       height: 59500

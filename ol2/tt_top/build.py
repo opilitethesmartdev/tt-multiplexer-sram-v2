@@ -40,6 +40,13 @@ from librelane.steps import (
 sys.path.append('../../py')
 import tt
 
+PNL_FORMAT = getattr(DesignFormat, 'POWERED_NETLIST', None)
+if PNL_FORMAT is None:
+	PNL_FORMAT = next(
+		(f for f in DesignFormat if getattr(f, 'value', None) == 'pnl'),
+		None,
+	)
+
 
 @Step.factory.register()
 class CustomPower(OdbpyStep):
@@ -65,6 +72,74 @@ class CustomRoute(OdbpyStep):
 			os.path.dirname(__file__),
 			"odb_route.py"
 		)
+
+
+@Step.factory.register()
+class PlaceCktAna(OdbpyStep):
+	"""Place the analog pads' tt_ckt_ana cells against their pads (TT dev-gf)."""
+
+	id = "TT.Top.PlaceCktAna"
+	name = "Place analog pads contacts to core"
+
+	def get_script_path(self):
+		return os.path.join(
+			os.path.dirname(__file__),
+			"odb_place_ckt_ana.py"
+		)
+
+
+@Step.factory.register()
+class FixupBTerms(OdbpyStep):
+	"""Drop the BTerms the pad ring leaves without any connection (TT dev-gf)."""
+
+	id = "TT.Top.FixupBTerms"
+	name = "Custom Fixups for TT Top Level"
+
+	def get_script_path(self):
+		return os.path.join(
+			os.path.dirname(__file__),
+			"odb_prune_bterms.py"
+		)
+
+
+@Step.factory.register()
+class FixupExtractedNetlist(Step):
+	"""List every pad_raw[i] as a port of the extracted tt_gf_wrapper.
+
+	TinyTapeout dev-gf's fix for the pad ring: the bond pad of a supply pad
+	belongs to its supply net and an NC pad connects to nothing, so Magic's
+	extracted subckt has no pad_raw[i] port for those 15 pads while the
+	netlist still does, and netgen fails pin matching. Adding the missing
+	ports (unconnected, as in the netlist) changes no connectivity.
+	"""
+
+	id = "TT.Top.FixupExtractedNetlist"
+	name = "Fix netlist port for LVS"
+
+	inputs = [DesignFormat.SPICE, PNL_FORMAT]
+	outputs = [DesignFormat.SPICE, PNL_FORMAT]
+
+	def run(self, state_in, **kwargs):
+		# OpenROAD sizes the pad_raw port from the highest pad that still has
+		# a terminal, so with the supply/NC pads pruned it writes
+		# `inout [55:0] pad_raw` and LVS (and the GL netlist) lose
+		# pad_raw[56..73]. Restore the full 74-pad port.
+		pnl_in = str(state_in[PNL_FORMAT])
+		pnl_out = os.path.join(self.step_dir, os.path.basename(pnl_in))
+		text, n = re.subn(r'inout\s*\[\d+:0\]\s*pad_raw\s*;',
+			'inout [73:0] pad_raw;', open(pnl_in).read(), count=1)
+		if n != 1:
+			raise RuntimeError(f'pad_raw port declaration not found in {pnl_in}')
+		open(pnl_out, 'w').write(text)
+
+		out = os.path.join(self.step_dir, f"{self.config['DESIGN_NAME']}.spice")
+		script = os.path.join(os.path.dirname(__file__), "../../py/gf_fixup_netlist.py")
+		self.run_subprocess([
+			"python3", script,
+			os.path.abspath(state_in[DesignFormat.SPICE]),
+			os.path.abspath(out),
+		])
+		return {DesignFormat.SPICE: Path(out), PNL_FORMAT: Path(pnl_out)}, {}
 
 
 @Step.factory.register()
@@ -642,12 +717,6 @@ class ExtractSpice(Magic.SpiceExtraction):
 		)
 
 
-PNL_FORMAT = getattr(DesignFormat, 'POWERED_NETLIST', None)
-if PNL_FORMAT is None:
-	PNL_FORMAT = next(
-		(f for f in DesignFormat if getattr(f, 'value', None) == 'pnl'),
-		None,
-	)
 
 
 @Step.factory.register()
@@ -859,10 +928,13 @@ class TopFlow(SequentialFlow):
 		Checker.YosysUnmappedCells,
 		Checker.YosysSynthChecks,
 		OpenROAD.Floorplan,
-		Odb.ApplyDEFTemplate,
-		Odb.CustomIOPlacement,
-		OptionalManualMacroPlacement,
+		# wafer.space 1x1 slot: the gf180mcu_ocd_io pad ring is part of this
+		# design (as in TinyTapeout dev-gf), not left to a harness.
 		CustomPower,
+		OpenROAD.PadRing,
+		PlaceCktAna,
+		FixupBTerms,
+		OptionalManualMacroPlacement,
 		OpenROAD.GeneratePDN,
 		OpenROAD.GlobalPlacement,
 		OpenROAD.DetailedPlacement,
@@ -891,8 +963,10 @@ class TopFlow(SequentialFlow):
 		ExtractSpice,
 		MergeWellNets,
 		Checker.IllegalOverlap,
+		FixupExtractedNetlist,
 		Netgen.LVS,
 		Checker.LVS,
+		KLayout.SealRing,
 		AddGLSupplyPorts,
 	]
 
@@ -1004,6 +1078,16 @@ if __name__ == '__main__':
 			"orientation": m.orient,
 		}
 
+	# The analog pads' clamp/contact cell (instantiated by tt_gf_gpio, placed
+	# by TT.Top.PlaceCktAna).
+	macros['tt_ckt_ana'] = {
+		'gds': [ f'dir::gds/tt_ckt_ana.gds', ],
+		'lef': [ f'dir::lef/tt_ckt_ana.lef', ],
+		'nl': f'dir::verilog/tt_ckt_ana.v',
+		'instances': { }
+	}
+	disc_modules.append('tt_ckt_ana')
+
 	# Generate logical stubs for user macros. SRAM-capable modules have
 	# the additional shared-memory pins in their Verilog interface.
 	mod_tpl = open('tt_um_tpl.v', 'r').read()
@@ -1069,6 +1153,7 @@ if __name__ == '__main__':
 			f"dir::{design_name}.v",
 			"dir::../../rtl/tt_top.v",
 			"dir::../../rtl/tt_gpio.v",
+			"dir::../../rtl/tt_gf_gpio.v",
 			"dir::../../rtl/tt_user_module.v",
 		],
 
@@ -1094,11 +1179,11 @@ if __name__ == '__main__':
 		"QUIT_ON_SYNTH_CHECKS"      : False,
 
 		# Floorplanning
-		"DIE_AREA"  : [  0.00,  0.00, 3166.63, 4766.63 ],
-		# X matches the GF180 die margin (cfg/gf180mcuD.yaml); the layout has
-		# to fit full user tiles plus power gates into the eight block
-		# columns, which the SKY130 85um margin does not allow.
-		"CORE_AREA" : [ 62.00, 85.00, 3104.63, 4681.63 ],
+		# wafer.space 1x1 slot with the pad ring inside the die (TinyTapeout
+		# dev-gf frame). The block grid (cfg/gf180mcuD.yaml, 450um margins)
+		# sits at 451.36..3479.84 x 490..4625.6, inside this core area.
+		"DIE_AREA"  : [   0.00,   0.00, 3932.00, 5122.00 ],
+		"CORE_AREA" : [ 440.00, 440.00, 3492.00, 4682.00 ],
 		"FP_SIZING" : "absolute",
 
 		# PDN
@@ -1150,9 +1235,13 @@ if __name__ == '__main__':
 		# the reserve only starves those channels: with a 5% reserve the global
 		# router finds a plan with zero overflow. Refuse congestion outright so
 		# a future regression fails here instead of in silicon.
+		# In the pad-ring frame the branch rows are 16um shorter, and even the
+		# 5% reserve left the branch 0 mux<->tile channel one track short
+		# (capacity 9, demand 10); with no reserve it routes with zero
+		# overflow. Congestion stays refused, so this cannot hide overflow.
 		"GRT_ALLOW_CONGESTION"  : False,
-		"GRT_ADJUSTMENT"        : 0.05,
-		"GRT_LAYER_ADJUSTMENTS" : [0.05, 0.05, 0.05, 0.05, 0.05],
+		"GRT_ADJUSTMENT"        : 0.0,
+		"GRT_LAYER_ADJUSTMENTS" : [0.0, 0.0, 0.0, 0.0, 0.0],
 		"GRT_OVERFLOW_ITERS"    : 100,
 		# The detailed router ran single threaded (~13 min); GitHub runners
 		# have 4 cores.
@@ -1189,6 +1278,13 @@ if __name__ == '__main__':
 		# the DEF labels gives Magic one port per pin name.
 		"MAGIC_DEF_LABELS" : True,
 		"MAGIC_EXT_SHORT_RESISTOR" : True, # Fixes LVS failures when more than two pins are connected to the same net
+		# With `extract warn all` (ExtractSpice) the gf180mcu_ocd_io pad cells
+		# produce ~170k "node labels should be inside overlap area" items.
+		# LibreLane only skips converting feedback.txt to a KLayout marker
+		# database above a count of *illegal overlaps*, so it tried to convert
+		# all of them and ran for 30+ minutes. The database is only a viewer
+		# aid (feedback.txt stays); always skip it.
+		"MAGIC_FEEDBACK_CONVERSION_THRESHOLD" : -1,
 		"IGNORE_DISCONNECTED_MODULES": disc_modules,
 
 		# Magic sign-off
@@ -1206,24 +1302,14 @@ if __name__ == '__main__':
 		"ERROR_ON_ILLEGAL_OVERLAPS": False,
 	}
 
-	# GF180 exposes the 74 raw pad terminals directly. The SKY130 OpenFrame
-	# DEF template has a different GPIO interface, so place GF180 pins by
-	# their physical pad order instead.
-	if tti.cfg.pdk.name == "gf180mcuD":
-		flow_cfg.update({
-			"FP_DEF_TEMPLATE": "dir::tt_gf_wrapper.def",
-			"FP_TEMPLATE_MATCH_MODE": "permissive",
-			"FP_TEMPLATE_COPY_POWER_PINS": True,
-			"IO_PIN_ORDER_CFG": "dir::gf180_pin_order.cfg",
-			"IO_PIN_H_LAYER": "Metal3",
-			"IO_PIN_V_LAYER": "Metal2",
-			"ERRORS_ON_UNMATCHED_IO": "both",
-		})
-	else:
-		flow_cfg.update({
-			"FP_DEF_TEMPLATE": "dir::openframe_project_wrapper.def",
-			"FP_TEMPLATE_COPY_POWER_PINS": True,
-		})
+	# Pad ring (TinyTapeout dev-gf): pad_raw[i] is gpio[i]'s pad cell, placed
+	# counter-clockwise from the bottom-left corner. No DEF template / IO pin
+	# placement: the only top-level terminals are the bond pads.
+	flow_cfg["PAD_CELL_LIBRARY"] = "gf180mcu_ocd_io"
+	flow_cfg["PAD_SOUTH"] = [ f"gpio\\[{i}\\].gpio_I.genblk1.pad_I" for i in range( 0,17) ]
+	flow_cfg["PAD_EAST"]  = [ f"gpio\\[{i}\\].gpio_I.genblk1.pad_I" for i in range(17,37) ]
+	flow_cfg["PAD_NORTH"] = [ f"gpio\\[{i}\\].gpio_I.genblk1.pad_I" for i in reversed(range(37,54)) ]
+	flow_cfg["PAD_WEST"]  = [ f"gpio\\[{i}\\].gpio_I.genblk1.pad_I" for i in reversed(range(54,74)) ]
 
 	# Update PDN config
 	pdn_width   =  8.75

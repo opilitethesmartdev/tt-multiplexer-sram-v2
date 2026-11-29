@@ -29,6 +29,15 @@ def power(
 
 	# Config
 	PDN = {
+		# Pad ring I/O supplies (gf180mcu_ocd_io DVDD/DVSS rails).
+		'dvss' : {
+			'type' :  'GROUND',
+			'pins' : [ 'DVSS' ],
+		},
+		'dvdd' : {
+			'type' :  'POWER',
+			'pins' : [ 'DVDD' ],
+		},
 		'vgnd' : {
 			'type' :  'GROUND',
 			# GF180MCU names the digital ground pin VSS (the SKY130
@@ -48,6 +57,12 @@ def power(
 			'type' : 'POWER',
 			'pins' : [ 'VAPWR' ],
 			'pg' : ( 'tt_pg_vaa_I', 'VAPWR', 'GAPWR' ),
+			# The two "VDD Analog" pads are asig_5p0 cells whose pad
+			# terminal is the analog supply.
+			'insts' : {
+				'gpio\\[25\\].gpio_I.genblk1.pad_I': [ 'ASIG5V', ],
+				'gpio\\[63\\].gpio_I.genblk1.pad_I': [ 'ASIG5V', ],
+			},
 		},
 	}
 

@@ -3099,6 +3099,116 @@ class PadPowerStraps:
 			f'{n_skip} skipped')
 
 
+class PadRingStrapper:
+	"""Strap the core power pads of the pad ring to the core ring.
+
+	Same idea as TinyTapeout dev-gf's RingPowerStrapper.strap_iterm: each
+	supply pad (gf180mcu_ocd_io vdd/vss/asig_5p0 used as a supply) has its
+	core-side pins on Metal2. A Metal2 strap runs from the pin straight to the
+	net's own ring segment on that side (crossing the other rings, which are on
+	Metal4/Metal5), with a via stack up to the ring's layer under the ring.
+
+	The GF180 ring here is not always four clean boxes (RingTie and pdngen's
+	snipping split it), so instead of assuming that, look up the RING segment of
+	this net on the pad's side that spans the pin.
+	"""
+
+	def __init__(self, reader):
+		self.reader = reader
+		tech = reader.db.getTech()
+		self.ly = {n: tech.findLayer(f'Metal{n}') for n in (2, 3, 4, 5)}
+		self.via = {
+			2: ViaGenerator(reader, 'Via2_GEN_HH'),
+			3: ViaGenerator(reader, 'Via3_GEN_HH'),
+			4: ViaGenerator(reader, 'Via4_GEN_HH'),
+		}
+
+	def ring_boxes(self, net):
+		boxes = []
+		for sw in net.getSWires():
+			for w in sw.getWires():
+				if w.isVia() or w.getWireShapeType() != 'RING':
+					continue
+				boxes.append(w)
+		return boxes
+
+	def pick(self, boxes, side, lo, hi):
+		if side in ('l', 'r'):
+			c = [b for b in boxes if b.getDX() < b.getDY() and b.yMin() <= lo and b.yMax() >= hi]
+			if not c:
+				return None
+			return min(c, key=lambda b: b.xMin()) if side == 'l' else max(c, key=lambda b: b.xMax())
+		c = [b for b in boxes if b.getDX() > b.getDY() and b.xMin() <= lo and b.xMax() >= hi]
+		if not c:
+			return None
+		return min(c, key=lambda b: b.yMin()) if side == 'b' else max(c, key=lambda b: b.yMax())
+
+	def stack(self, sw, top, x0, y0, x1, y1):
+		"""Metal3..Metal{top} landing plus vias, Metal2 up to Metal{top}."""
+		xm, ym = (x0 + x1) // 2, (y0 + y1) // 2
+		for n in range(3, top + 1):
+			odb.createSBoxes(sw, self.ly[n], [odb.Rect(x0, y0, x1, y1)], "STRIPE")
+		for n in range(2, top):
+			v = self.via[n].get4sz(x1 - x0, y1 - y0)
+			odb.createSBoxes(sw, v, [odb.Point(xm, ym)], "STRIPE")
+
+	def strap_iterm(self, sw, boxes, iterm):
+		core = self.reader.block.getCoreArea()
+		n = 0
+		for ly, r in iterm.getGeometries():
+			if ly.getName() != 'Metal2':
+				continue
+			if r.xMax() < core.xMin():
+				side, lo, hi = 'l', r.yMin(), r.yMax()
+			elif r.xMin() > core.xMax():
+				side, lo, hi = 'r', r.yMin(), r.yMax()
+			elif r.yMax() < core.yMin():
+				side, lo, hi = 'b', r.xMin(), r.xMax()
+			elif r.yMin() > core.yMax():
+				side, lo, hi = 't', r.xMin(), r.xMax()
+			else:
+				continue
+			b = self.pick(boxes, side, lo, hi)
+			if b is None:
+				continue
+			top = int(b.getTechLayer().getName()[-1])
+			if side == 'l':
+				odb.createSBoxes(sw, self.ly[2], [odb.Rect(r.xMax(), r.yMin(), b.xMax(), r.yMax())], "STRIPE")
+				self.stack(sw, top, b.xMin(), r.yMin(), b.xMax(), r.yMax())
+			elif side == 'r':
+				odb.createSBoxes(sw, self.ly[2], [odb.Rect(b.xMin(), r.yMin(), r.xMin(), r.yMax())], "STRIPE")
+				self.stack(sw, top, b.xMin(), r.yMin(), b.xMax(), r.yMax())
+			elif side == 'b':
+				odb.createSBoxes(sw, self.ly[2], [odb.Rect(r.xMin(), r.yMax(), r.xMax(), b.yMax())], "STRIPE")
+				self.stack(sw, top, r.xMin(), b.yMin(), r.xMax(), b.yMax())
+			else:
+				odb.createSBoxes(sw, self.ly[2], [odb.Rect(r.xMin(), b.yMin(), r.xMax(), r.yMin())], "STRIPE")
+				self.stack(sw, top, r.xMin(), b.yMin(), r.xMax(), b.yMax())
+			n += 1
+		return n
+
+	def run(self):
+		for net in self.reader.block.getNets():
+			if net.getSigType() not in ('POWER', 'GROUND'):
+				continue
+			boxes = self.ring_boxes(net)
+			if not boxes:
+				continue
+			sw = None
+			done = 0
+			pads = 0
+			for iterm in net.getITerms():
+				if not iterm.getInst().getName().endswith('.pad_I'):
+					continue
+				pads += 1
+				if sw is None:
+					sw = odb.dbSWire.create(net, "ROUTED")
+				done += self.strap_iterm(sw, boxes, iterm)
+			print(f'PadRingStrapper: {net.getName()}: {done} straps from {pads} pad pins')
+			if pads and not done:
+				raise RuntimeError(f'No pad of {net.getName()} could be strapped to its ring')
+
+
 class RingPowerStrapper:
 
 	def __init__(self, reader):
@@ -3235,12 +3345,16 @@ class RingPowerStrapper:
 		# Complete the ring with met4 on top/bottom
 		self.complete_ring(net, ring)
 
-		# Create new SWire for our straps
+		# Strap die-edge Metal3 BTerms. In the pad-ring frame the supply BTerms
+		# are the bond pads (Metal5, PadRing) and the pads are strapped by
+		# PadRingStrapper, so nothing is drawn here; drop the SWire then: an
+		# empty one is written to the DEF as a bare "+ ROUTED" that Magic's DEF
+		# reader rejects.
 		sw = odb.dbSWire.create(net, "ROUTED")
-
-		# Find all the BTerms
 		for bterm in net.getBTerms():
 			self.strap_bterm(net, ring, sw, bterm)
+		if not list(sw.getWires()):
+			odb.dbSWire.destroy(sw)
 
 	def run(self):
 		# Scan all power nets and check if they need strapping
@@ -3873,6 +3987,10 @@ def route(
 
 	# Create the ring power straps
 	p = RingPowerStrapper(reader)
+	p.run()
+
+	# Strap the pad ring's core power pads to the core ring
+	p = PadRingStrapper(reader)
 	p.run()
 
 	# Smooth out narrow necks where two power steps' Metal4 meets

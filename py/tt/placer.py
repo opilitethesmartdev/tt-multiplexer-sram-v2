@@ -280,9 +280,33 @@ class ModulePlacer:
 						f"(enabled branches: {sorted(self.sram_branches)})"
 					)
 
+		# Keep the shared SRAM's 4x4 slot free. The playground only adds the
+		# explicit common_sram entry after the projects are placed (its
+		# tooling maps every placed module back to a project), so without
+		# this the first pass can put a project there and the second one
+		# fails. The placeholder is not written to modules_placed.yaml.
+		sram = getattr(self.cfg.tt, 'sram', None)
+		slot = sram.get('common_slot', None) if sram is not None else None
+		if slot and not any(m.common_sram for m in self.modules):
+			mod = ModuleSlot(self, {
+				'name': 'common_sram', 'x': slot['x'], 'y': slot['y'],
+				'width': 4, 'height': 4, 'pg_vdd': False, 'common_sram': True,
+			})
+			# Only if nothing pre-placed already uses those sites (the formal
+			# test fills the whole grid, the slot included, on purpose).
+			slot_sites = set(self._sites_for_module(mod, mod.pos_x, mod.pos_y))
+			taken = set()
+			for m in self.modules:
+				if (m.pos_x is not None) and (m.pos_y is not None):
+					taken.update(self._sites_for_module(m, m.pos_x, m.pos_y))
+			if not (slot_sites & taken):
+				mod.placeholder = True
+				self.modules.append(mod)
+
 	def save_modules(self, mod_file):
 		data = {
-			'modules': [ m.as_dict() for m in self.modules ],
+			'modules': [ m.as_dict() for m in self.modules
+				if not getattr(m, 'placeholder', False) ],
 		}
 		with open(mod_file, 'w') as fh:
 			fh.write(yaml.dump(data))

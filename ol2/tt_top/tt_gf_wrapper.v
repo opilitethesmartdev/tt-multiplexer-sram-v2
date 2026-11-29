@@ -1,77 +1,161 @@
 /*
  * tt_gf_wrapper.v
  *
- * GF180MCU Top Level Wrapper for TinyTapeout Multiplexer
+ * Top level for TT on gf180mcuD: the gf180mcu_ocd_io pad ring around tt_top
+ * (wafer.space 1x1 slot). Pad table remapped to the 44-pad shared-SRAM
+ * tt_top; the 10 analog pads it does not wire are NC (asig_5p0, no core net).
  *
- * Copyright (c) 2024
+ * Copyright (c) 2025 Sylvain Munaut <tnt@246tNt.com>
  * SPDX-License-Identifier: Apache-2.0
  */
 
 `default_nettype none
-`include "tt_defs.vh"
 
 module tt_gf_wrapper (
-`ifdef USE_POWER_PINS
-	inout wire VDPWR,
-	inout wire VAPWR,
-	inout wire VGND,
-`endif
 	inout wire [73:0] pad_raw
 );
 
-	wire [43:0] io_ana;
-	wire [43:0] io_in;
-	wire [43:0] io_out;
-	wire [43:0] io_oex;
-	wire        k_zero;
-	wire        k_one;
+	// Signals
+	// -------
 
-	// Control pads (0..5)
-	assign io_in[43:38] = pad_raw[5:0];
+	wire dvdd;
+	wire dvss;
+	wire vdpwr;
+	wire vapwr;
+	wire vgnd;
 
-	// Analog-capable pads
-	assign io_in[37:32] = pad_raw[32:27];
-	assign io_in[12:7]  = pad_raw[24:19];
+	wire k_zero;
+	wire k_one;
 
-	// Dedicated outputs (uo[7:0])
-	assign io_in[31:24] = pad_raw[16:9];
+	wire [43:0] pad_in;
+	wire [43:0] pad_out;
+	wire [43:0] pad_oex;
+	wire [43:0] pad_ana;
 
-	// Bidirectional IOs (uio[7:0])
-	assign io_in[23:16] = pad_raw[44:37];
 
-	// Dedicated inputs plus clock and reset
-	assign io_in[15]   = pad_raw[54]; // u_rst_n
-	assign io_in[14]   = pad_raw[55]; // u_clk
-	assign io_in[13]   = pad_raw[53]; // ui_in[7]
-	assign io_in[6:0]  = pad_raw[52:46]; // ui_in[6:0]
-
-	// Expose the twelve analog-capable pads used by tt_top.
-	// Keep both directions connected so user analog switches can pass
-	// signals between the physical pads and the user modules.
-	assign io_ana[12:7] = pad_raw[24:19];
-	assign pad_raw[24:19] = io_ana[12:7];
-	assign io_ana[37:32] = pad_raw[32:27];
-	assign pad_raw[32:27] = io_ana[37:32];
-
-	// Drive dedicated output and bidirectional pads only when enabled.
-	// GF180 uses active-high output enables.
-	assign pad_raw[16:9]  = io_oex[31:24] ? io_out[31:24] : 8'bz;
-	assign pad_raw[44:37] = io_oex[23:16] ? io_out[23:16] : 8'bz;
+	// Main core
+	// ---------
 
 	tt_top top_I (
-`ifdef USE_POWER_PINS
-		.VDPWR  (VDPWR),
-		.VAPWR  (VAPWR),
-		.VGND   (VGND),
-`endif
-		.io_ana (io_ana),
-		.io_in  (io_in),
-		.io_out (io_out),
-		.io_oex (io_oex),
-		.k_zero (k_zero),
-		.k_one  (k_one)
+		.io_ana      (pad_ana),
+		.io_in       (pad_in),
+		.io_out      (pad_out),
+		.io_oex      (pad_oex),
+		.k_zero      (k_zero),
+		.k_one       (k_one)
 	);
 
-endmodule // tt_gf_wrapper
 
-`default_nettype wire
+	// GPIO configuration
+	// ------------------
+
+	localparam [15:0] TT_PAD_NC         = 16'b00000_0_00_0_000_0000;
+
+	localparam [15:0] TT_PAD_CTRL       = 16'b00000_1_01_0_000_0101;
+	localparam [15:0] TT_PAD_IN         = 16'b00000_0_00_0_000_0101;
+	localparam [15:0] TT_PAD_OUT        = 16'b00000_0_00_0_100_0110;
+	localparam [15:0] TT_PAD_INOUT      = 16'b00000_0_00_0_100_0111;
+	localparam [15:0] TT_PAD_ANALOG     = 16'b00000_0_00_0_000_1111;
+	localparam [15:0] TT_PAD_PWR_CORE   = 16'b00000_0_00_0_000_1001;
+	localparam [15:0] TT_PAD_GND_CORE   = 16'b00000_0_00_0_000_1000;
+	localparam [15:0] TT_PAD_PWR_IO     = 16'b00000_0_00_0_000_1011;
+	localparam [15:0] TT_PAD_GND_IO     = 16'b00000_0_00_0_000_1010;
+	localparam [15:0] TT_PAD_PWR_ANALOG = 16'b00000_0_00_0_000_1101;
+	localparam [15:0] TT_PAD_GND_ANALOG = 16'b00000_0_00_0_000_1100;
+
+	localparam [74*24-1:0] CONFIG = {
+		8'd0,	TT_PAD_PWR_IO,	/* [73] VDD IO */
+		8'd0,	TT_PAD_GND_IO,	/* [72] GND IO */
+		8'd0,	TT_PAD_PWR_CORE,	/* [71] VDD Core */
+		8'd0,	TT_PAD_GND_CORE,	/* [70] GND Core */
+		8'd0,	TT_PAD_NC,	/* [69] unused analog */
+		8'd0,	TT_PAD_NC,	/* [68] unused analog */
+		8'd0,	TT_PAD_NC,	/* [67] unused analog */
+		8'd0,	TT_PAD_NC,	/* [66] unused analog */
+		8'd0,	TT_PAD_NC,	/* [65] unused analog */
+		8'd0,	TT_PAD_NC,	/* [64] unused analog */
+		8'd0,	TT_PAD_PWR_ANALOG,	/* [63] VDD Analog */
+		8'd0,	TT_PAD_GND_ANALOG,	/* [62] GND Analog */
+		8'd0,	TT_PAD_NC,	/* [61] unused analog */
+		8'd0,	TT_PAD_NC,	/* [60] unused analog */
+		8'd0,	TT_PAD_NC,	/* [59] unused analog */
+		8'd0,	TT_PAD_NC,	/* [58] unused analog */
+		8'd0,	TT_PAD_PWR_IO,	/* [57] VDD IO */
+		8'd0,	TT_PAD_GND_IO,	/* [56] GND IO */
+		8'd14,	TT_PAD_IN,	/* [55] u_clk */
+		8'd15,	TT_PAD_IN,	/* [54] u_rst_n */
+		8'd13,	TT_PAD_IN,	/* [53] ui[7] */
+		8'd6,	TT_PAD_IN,	/* [52] ui[6] */
+		8'd5,	TT_PAD_IN,	/* [51] ui[5] */
+		8'd4,	TT_PAD_IN,	/* [50] ui[4] */
+		8'd3,	TT_PAD_IN,	/* [49] ui[3] */
+		8'd2,	TT_PAD_IN,	/* [48] ui[2] */
+		8'd1,	TT_PAD_IN,	/* [47] ui[1] */
+		8'd0,	TT_PAD_IN,	/* [46] ui[0] */
+		8'd0,	TT_PAD_GND_IO,	/* [45] GND IO */
+		8'd23,	TT_PAD_INOUT,	/* [44] uio[7] */
+		8'd22,	TT_PAD_INOUT,	/* [43] uio[6] */
+		8'd21,	TT_PAD_INOUT,	/* [42] uio[5] */
+		8'd20,	TT_PAD_INOUT,	/* [41] uio[4] */
+		8'd19,	TT_PAD_INOUT,	/* [40] uio[3] */
+		8'd18,	TT_PAD_INOUT,	/* [39] uio[2] */
+		8'd17,	TT_PAD_INOUT,	/* [38] uio[1] */
+		8'd16,	TT_PAD_INOUT,	/* [37] uio[0] */
+		8'd0,	TT_PAD_PWR_IO,	/* [36] VDD IO */
+		8'd0,	TT_PAD_GND_IO,	/* [35] GND IO */
+		8'd0,	TT_PAD_PWR_CORE,	/* [34] VDD Core */
+		8'd0,	TT_PAD_GND_CORE,	/* [33] GND Core */
+		8'd37,	TT_PAD_ANALOG,	/* [32] analog[11] */
+		8'd36,	TT_PAD_ANALOG,	/* [31] analog[10] */
+		8'd35,	TT_PAD_ANALOG,	/* [30] analog[9] */
+		8'd34,	TT_PAD_ANALOG,	/* [29] analog[8] */
+		8'd33,	TT_PAD_ANALOG,	/* [28] analog[7] */
+		8'd32,	TT_PAD_ANALOG,	/* [27] analog[6] */
+		8'd0,	TT_PAD_GND_ANALOG,	/* [26] GND Analog */
+		8'd0,	TT_PAD_PWR_ANALOG,	/* [25] VDD Analog */
+		8'd12,	TT_PAD_ANALOG,	/* [24] analog[5] */
+		8'd11,	TT_PAD_ANALOG,	/* [23] analog[4] */
+		8'd10,	TT_PAD_ANALOG,	/* [22] analog[3] */
+		8'd9,	TT_PAD_ANALOG,	/* [21] analog[2] */
+		8'd8,	TT_PAD_ANALOG,	/* [20] analog[1] */
+		8'd7,	TT_PAD_ANALOG,	/* [19] analog[0] */
+		8'd0,	TT_PAD_GND_IO,	/* [18] GND IO */
+		8'd0,	TT_PAD_PWR_IO,	/* [17] VDD IO */
+		8'd31,	TT_PAD_OUT,	/* [16] uo[7] */
+		8'd30,	TT_PAD_OUT,	/* [15] uo[6] */
+		8'd29,	TT_PAD_OUT,	/* [14] uo[5] */
+		8'd28,	TT_PAD_OUT,	/* [13] uo[4] */
+		8'd27,	TT_PAD_OUT,	/* [12] uo[3] */
+		8'd26,	TT_PAD_OUT,	/* [11] uo[2] */
+		8'd25,	TT_PAD_OUT,	/* [10] uo[1] */
+		8'd24,	TT_PAD_OUT,	/* [ 9] uo[0] */
+		8'd0,	TT_PAD_GND_IO,	/* [ 8] GND IO */
+		8'd0,	TT_PAD_NC,	/* [ 7] rsvd */
+		8'd0,	TT_PAD_NC,	/* [ 6] rsvd */
+		8'd0,	TT_PAD_NC,	/* [ 5] rsvd */
+		8'd0,	TT_PAD_NC,	/* [ 4] rsvd */
+		8'd0,	TT_PAD_NC,	/* [ 3] rsvd */
+		8'd40,	TT_PAD_CTRL,	/* [ 2] ctrl_sel_rst_n */
+		8'd39,	TT_PAD_CTRL,	/* [ 1] ctrl_sel_inc */
+		8'd38,	TT_PAD_CTRL	/* [ 0] ctrl_ena */
+	};
+
+	genvar i;
+	for (i=0; i<74; i=i+1)
+	begin : gpio
+		localparam [23:0] PAD_CFG = CONFIG[24*i+:24];
+
+		tt_gf_gpio #(
+			.CONFIG(PAD_CFG[15:0])
+		) gpio_I (
+			.k_zero  (k_zero),
+			.k_one   (k_one),
+			.pad_ana (pad_ana[PAD_CFG[23:16]]),
+			.pad_in  (pad_in[PAD_CFG[23:16]]),
+			.pad_out (pad_out[PAD_CFG[23:16]]),
+			.pad_oe  (pad_oex[PAD_CFG[23:16]]),
+			.pad_raw (pad_raw[i])
+		);
+	end
+
+endmodule	// tt_gf_wrapper
